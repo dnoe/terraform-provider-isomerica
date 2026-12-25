@@ -1,0 +1,6 @@
+terraform-provider-isomerica
+*.tfstate
+*.tfstate.*
+.terraform/
+dist/
+.DS_Store
