@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -54,7 +55,7 @@ func (r *mapHookRouteResource) Schema(_ context.Context, _ resource.SchemaReques
 			"unmatched_policy": schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("drop_200")},
 			"enabled":          schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(true)},
 			"ingest_url":       schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
-			"inbound_secret":   schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"inbound_secret":   schema.StringAttribute{Optional: true, Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"signing_secret":   schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 		},
 	}
@@ -77,14 +78,18 @@ func (r *mapHookRouteResource) buildPayload(m *mapHookRouteModel) (map[string]an
 	if err != nil {
 		return nil, fmt.Errorf("invalid program_json: %w", err)
 	}
-	return map[string]any{
+	body := map[string]any{
 		"name":             m.Name.ValueString(),
 		"program":          prog,
 		"auth_mode":        m.AuthMode.ValueString(),
 		"unmapped_policy":  m.UnmappedPolicy.ValueString(),
 		"unmatched_policy": m.UnmatchedPolicy.ValueString(),
 		"enabled":          m.Enabled.ValueBool(),
-	}, nil
+	}
+	if !m.InboundSecret.IsNull() && !m.InboundSecret.IsUnknown() && m.InboundSecret.ValueString() != "" {
+		body["inbound_secret"] = m.InboundSecret.ValueString()
+	}
+	return body, nil
 }
 
 func (r *mapHookRouteResource) applyResp(raw map[string]any, m *mapHookRouteModel) {
@@ -107,6 +112,11 @@ func (r *mapHookRouteResource) applyResp(raw map[string]any, m *mapHookRouteMode
 	if _, ok := obj["enabled"]; ok {
 		m.Enabled = boolOrDefault(obj, "enabled", true)
 	}
+	if prog, ok := raw["program"]; ok && prog != nil {
+		if b, err := json.Marshal(prog); err == nil && (m.ProgramJSON.IsNull() || m.ProgramJSON.IsUnknown() || m.ProgramJSON.ValueString() == "") {
+			m.ProgramJSON = types.StringValue(string(b))
+		}
+	}
 	if v := strOrNull(raw, "ingest_url"); !v.IsNull() {
 		m.IngestURL = v
 	} else if v := strOrNull(obj, "ingest_url"); !v.IsNull() {
@@ -115,9 +125,16 @@ func (r *mapHookRouteResource) applyResp(raw map[string]any, m *mapHookRouteMode
 	if v := strOrNull(raw, "inbound_secret"); !v.IsNull() {
 		m.InboundSecret = v
 	}
-	if v := strOrNull(raw, "signing_secret"); !v.IsNull() {
+	// maphook POST /v1/routes returns outbound_secret (not signing_secret).
+	if v := strOrNull(raw, "outbound_secret"); !v.IsNull() {
+		m.SigningSecret = v
+	} else if v := strOrNull(raw, "signing_secret"); !v.IsNull() {
 		m.SigningSecret = v
 	}
+	resolveUnknownString(&m.ID)
+	resolveUnknownString(&m.IngestURL)
+	resolveUnknownString(&m.InboundSecret)
+	resolveUnknownString(&m.SigningSecret)
 }
 
 func (r *mapHookRouteResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -146,8 +163,13 @@ func (r *mapHookRouteResource) Read(ctx context.Context, req resource.ReadReques
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	idSeg, err := safePathSeg(state.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Route ID", err.Error())
+		return
+	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, "maphook", http.MethodGet, "/v1/routes/"+state.ID.ValueString(), nil, &raw); err != nil {
+	if err := r.client.DoJSON(ctx, "maphook", http.MethodGet, "/v1/routes/"+idSeg, nil, &raw); err != nil {
 		if client.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -165,13 +187,18 @@ func (r *mapHookRouteResource) Update(ctx context.Context, req resource.UpdateRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	idSeg, err := safePathSeg(plan.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Route ID", err.Error())
+		return
+	}
 	payload, err := r.buildPayload(&plan)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid Configuration", err.Error())
 		return
 	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, "maphook", http.MethodPatch, "/v1/routes/"+plan.ID.ValueString(), payload, &raw); err != nil {
+	if err := r.client.DoJSON(ctx, "maphook", http.MethodPatch, "/v1/routes/"+idSeg, payload, &raw); err != nil {
 		resp.Diagnostics.AddError("Update MapHook Route Failed", err.Error())
 		return
 	}
@@ -185,11 +212,20 @@ func (r *mapHookRouteResource) Delete(ctx context.Context, req resource.DeleteRe
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.DoJSON(ctx, "maphook", http.MethodDelete, "/v1/routes/"+state.ID.ValueString(), nil, nil); err != nil && !client.IsNotFound(err) {
+	idSeg, err := safePathSeg(state.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Route ID", err.Error())
+		return
+	}
+	if err := r.client.DoJSON(ctx, "maphook", http.MethodDelete, "/v1/routes/"+idSeg, nil, nil); err != nil && !client.IsNotFound(err) {
 		resp.Diagnostics.AddError("Delete MapHook Route Failed", err.Error())
 	}
 }
 
 func (r *mapHookRouteResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if _, err := safePathSeg(req.ID, "id"); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

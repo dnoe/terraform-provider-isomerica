@@ -37,6 +37,7 @@ type spoolHookQueueModel struct {
 	MaxAttempts      types.Int64  `tfsdk:"max_attempts"`
 	DLQTTLSec        types.Int64  `tfsdk:"dlq_ttl_sec"`
 	IngestURL        types.String `tfsdk:"ingest_url"`
+	IngestToken      types.String `tfsdk:"ingest_token"`
 	InboundSecret    types.String `tfsdk:"inbound_secret"`
 	OutboundSecret   types.String `tfsdk:"outbound_secret"`
 }
@@ -53,7 +54,7 @@ func (r *spoolHookQueueResource) Schema(_ context.Context, _ resource.SchemaRequ
 		Attributes: map[string]schema.Attribute{
 			"id":                schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"name":              schema.StringAttribute{Required: true},
-			"mode":              schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("push")},
+			"mode":              schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("push"), PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()}},
 			"target_url":        schema.StringAttribute{Optional: true},
 			"inbound_auth_type": schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("bearer")},
 			"dedupe_jsonpath":   schema.StringAttribute{Optional: true},
@@ -64,8 +65,9 @@ func (r *spoolHookQueueResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"max_attempts":      schema.Int64Attribute{Optional: true, Computed: true, Default: int64default.StaticInt64(8)},
 			"dlq_ttl_sec":       schema.Int64Attribute{Optional: true, Computed: true, Default: int64default.StaticInt64(604800)},
 			"ingest_url":        schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
-			"inbound_secret":    schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
-			"outbound_secret":   schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"ingest_token":      schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"inbound_secret":    schema.StringAttribute{Optional: true, Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"outbound_secret":   schema.StringAttribute{Optional: true, Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 		},
 	}
 }
@@ -82,10 +84,9 @@ func (r *spoolHookQueueResource) Configure(_ context.Context, req resource.Confi
 	r.client = cli
 }
 
-func (r *spoolHookQueueResource) buildPayload(m *spoolHookQueueModel) map[string]any {
+func (r *spoolHookQueueResource) buildPayload(m *spoolHookQueueModel, isUpdate bool) map[string]any {
 	body := map[string]any{
 		"name":              m.Name.ValueString(),
-		"mode":              m.Mode.ValueString(),
 		"inbound_auth_type": m.InboundAuthType.ValueString(),
 		"dedupe_window_sec": m.DedupeWindowSec.ValueInt64(),
 		"max_concurrency":   m.MaxConcurrency.ValueInt64(),
@@ -93,14 +94,29 @@ func (r *spoolHookQueueResource) buildPayload(m *spoolHookQueueModel) map[string
 		"max_attempts":      m.MaxAttempts.ValueInt64(),
 		"dlq_ttl_sec":       m.DLQTTLSec.ValueInt64(),
 	}
+	if !isUpdate {
+		body["mode"] = m.Mode.ValueString()
+	}
 	if !m.TargetURL.IsNull() && !m.TargetURL.IsUnknown() {
 		body["target_url"] = m.TargetURL.ValueString()
+	} else if isUpdate {
+		body["target_url"] = ""
 	}
 	if !m.DedupeJSONPath.IsNull() && !m.DedupeJSONPath.IsUnknown() {
 		body["dedupe_jsonpath"] = m.DedupeJSONPath.ValueString()
+	} else if isUpdate {
+		body["dedupe_jsonpath"] = ""
 	}
 	if !m.OrderingJSONPath.IsNull() && !m.OrderingJSONPath.IsUnknown() {
 		body["ordering_jsonpath"] = m.OrderingJSONPath.ValueString()
+	} else if isUpdate {
+		body["ordering_jsonpath"] = ""
+	}
+	if !m.InboundSecret.IsNull() && !m.InboundSecret.IsUnknown() && m.InboundSecret.ValueString() != "" {
+		body["inbound_secret"] = m.InboundSecret.ValueString()
+	}
+	if !m.OutboundSecret.IsNull() && !m.OutboundSecret.IsUnknown() && m.OutboundSecret.ValueString() != "" {
+		body["outbound_secret"] = m.OutboundSecret.ValueString()
 	}
 	return body
 }
@@ -148,12 +164,22 @@ func (r *spoolHookQueueResource) applyResp(raw map[string]any, m *spoolHookQueue
 	} else if v := strOrNull(obj, "ingest_url"); !v.IsNull() {
 		m.IngestURL = v
 	}
+	if v := strOrNull(raw, "ingest_token"); !v.IsNull() {
+		m.IngestToken = v
+	} else if v := strOrNull(obj, "ingest_token"); !v.IsNull() {
+		m.IngestToken = v
+	}
 	if v := strOrNull(raw, "inbound_secret"); !v.IsNull() {
 		m.InboundSecret = v
 	}
 	if v := strOrNull(raw, "outbound_secret"); !v.IsNull() {
 		m.OutboundSecret = v
 	}
+	resolveUnknownString(&m.ID)
+	resolveUnknownString(&m.IngestURL)
+	resolveUnknownString(&m.IngestToken)
+	resolveUnknownString(&m.InboundSecret)
+	resolveUnknownString(&m.OutboundSecret)
 }
 
 func (r *spoolHookQueueResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -163,7 +189,7 @@ func (r *spoolHookQueueResource) Create(ctx context.Context, req resource.Create
 		return
 	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, "spoolhook", http.MethodPost, "/v1/queues", r.buildPayload(&plan), &raw); err != nil {
+	if err := r.client.DoJSON(ctx, "spoolhook", http.MethodPost, "/v1/queues", r.buildPayload(&plan, false), &raw); err != nil {
 		resp.Diagnostics.AddError("Create SpoolHook Queue Failed", err.Error())
 		return
 	}
@@ -177,8 +203,13 @@ func (r *spoolHookQueueResource) Read(ctx context.Context, req resource.ReadRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	idSeg, err := safePathSeg(state.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Queue ID", err.Error())
+		return
+	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, "spoolhook", http.MethodGet, "/v1/queues/"+state.ID.ValueString(), nil, &raw); err != nil {
+	if err := r.client.DoJSON(ctx, "spoolhook", http.MethodGet, "/v1/queues/"+idSeg, nil, &raw); err != nil {
 		if client.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -196,8 +227,13 @@ func (r *spoolHookQueueResource) Update(ctx context.Context, req resource.Update
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	idSeg, err := safePathSeg(plan.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Queue ID", err.Error())
+		return
+	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, "spoolhook", http.MethodPatch, "/v1/queues/"+plan.ID.ValueString(), r.buildPayload(&plan), &raw); err != nil {
+	if err := r.client.DoJSON(ctx, "spoolhook", http.MethodPatch, "/v1/queues/"+idSeg, r.buildPayload(&plan, true), &raw); err != nil {
 		resp.Diagnostics.AddError("Update SpoolHook Queue Failed", err.Error())
 		return
 	}
@@ -211,11 +247,20 @@ func (r *spoolHookQueueResource) Delete(ctx context.Context, req resource.Delete
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.DoJSON(ctx, "spoolhook", http.MethodDelete, "/v1/queues/"+state.ID.ValueString(), nil, nil); err != nil && !client.IsNotFound(err) {
+	idSeg, err := safePathSeg(state.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Queue ID", err.Error())
+		return
+	}
+	if err := r.client.DoJSON(ctx, "spoolhook", http.MethodDelete, "/v1/queues/"+idSeg, nil, nil); err != nil && !client.IsNotFound(err) {
 		resp.Diagnostics.AddError("Delete SpoolHook Queue Failed", err.Error())
 	}
 }
 
 func (r *spoolHookQueueResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if _, err := safePathSeg(req.ID, "id"); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

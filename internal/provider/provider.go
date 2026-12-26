@@ -56,7 +56,7 @@ func (p *IsomericaProvider) Schema(_ context.Context, _ provider.SchemaRequest, 
 	resp.Schema = schema.Schema{
 		Description: "Official Terraform provider for the Isomerica *hook.dev webhook & protocol API suite. Configure a single unified suite_api_key (iso_suite_*) or per-service API keys.",
 		Attributes: map[string]schema.Attribute{
-			"suite_api_key":       schema.StringAttribute{Optional: true, Sensitive: true, Description: "Unified iso_suite_* API key (env: ISOMERICA_SUITE_API_KEY)."},
+			"suite_api_key":       schema.StringAttribute{Optional: true, Sensitive: true, Description: "Unified iso_suite_* API key for pipeline services (sievehook, maphook, joinhook, spoolhook) (env: ISOMERICA_SUITE_API_KEY)."},
 			"sievehook_api_key":   schema.StringAttribute{Optional: true, Sensitive: true, Description: "Per-service SieveHook API key (env: SIEVEHOOK_API_KEY)."},
 			"maphook_api_key":     schema.StringAttribute{Optional: true, Sensitive: true, Description: "Per-service MapHook API key (env: MAPHOOK_API_KEY)."},
 			"joinhook_api_key":    schema.StringAttribute{Optional: true, Sensitive: true, Description: "Per-service JoinHook API key (env: JOINHOOK_API_KEY)."},
@@ -102,6 +102,15 @@ func (p *IsomericaProvider) Configure(ctx context.Context, req provider.Configur
 		resp.Diagnostics.Append(data.Endpoints.ElementsAs(ctx, &eps, false)...)
 		if resp.Diagnostics.HasError() {
 			return
+		}
+		allowCustom := strings.EqualFold(strings.TrimSpace(os.Getenv("ISOMERICA_ALLOW_CUSTOM_ENDPOINTS")), "true")
+		for svc, rawURL := range eps {
+			validated, err := client.ValidateEndpoint(rawURL, allowCustom)
+			if err != nil {
+				resp.Diagnostics.AddError("Untrusted Endpoint Override", "Service "+svc+": "+err.Error())
+				return
+			}
+			eps[svc] = validated
 		}
 	}
 

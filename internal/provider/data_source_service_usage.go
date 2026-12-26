@@ -54,6 +54,17 @@ func (d *serviceUsageDataSource) Configure(_ context.Context, req datasource.Con
 	d.client = cli
 }
 
+func serviceUsageEndpoint(service string) string {
+	switch service {
+	case "sievehook", "maphook", "joinhook", "spoolhook":
+		return "/v1/suite/status"
+	case "zughook":
+		return "/v1/tenant/me"
+	default:
+		return "/v1/usage"
+	}
+}
+
 func (d *serviceUsageDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	var cfg serviceUsageModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
@@ -61,16 +72,18 @@ func (d *serviceUsageDataSource) Read(ctx context.Context, req datasource.ReadRe
 		return
 	}
 	svc := cfg.Service.ValueString()
-	usagePath := "/v1/usage"
-	switch svc {
-	case "sievehook":
-		usagePath = "/v1/billing"
-	case "maphook", "joinhook", "spoolhook":
-		usagePath = "/v1/account"
-	}
 	var raw map[string]any
-	if err := d.client.DoJSON(ctx, svc, http.MethodGet, usagePath, nil, &raw); err != nil {
+	if err := d.client.DoJSON(ctx, svc, http.MethodGet, serviceUsageEndpoint(svc), nil, &raw); err != nil {
 		resp.Diagnostics.AddError("Read Service Usage Failed", err.Error())
+		return
+	}
+	if svc == "zughook" {
+		bill := unwrapNestedObj(raw, "billing")
+		cfg.Plan = strOrNull(bill, "plan")
+		cfg.UnitsUsed = int64OrDefault(bill, "current_period_usage", 0)
+		cfg.HardSpendCapCents = int64OrNull(bill, "hard_invoice_cap")
+		cfg.PeriodKey = strOrNull(bill, "period_month")
+		resp.Diagnostics.Append(resp.State.Set(ctx, &cfg)...)
 		return
 	}
 	ten := unwrapNestedObj(raw, "tenant")
@@ -83,8 +96,10 @@ func (d *serviceUsageDataSource) Read(ctx context.Context, req datasource.ReadRe
 		cfg.UnitsUsed = int64OrDefault(raw, "units_used", 0)
 	} else if u, ok := raw["usage"].(map[string]any); ok {
 		cfg.UnitsUsed = int64OrDefault(u, "units_used", 0)
-	} else {
+	} else if _, ok := ten["monthly_delivered"]; ok {
 		cfg.UnitsUsed = int64OrDefault(ten, "monthly_delivered", 0)
+	} else {
+		cfg.UnitsUsed = types.Int64Value(0)
 	}
 	if _, ok := raw["hard_spend_cap_cents"]; ok {
 		cfg.HardSpendCapCents = int64OrNull(raw, "hard_spend_cap_cents")

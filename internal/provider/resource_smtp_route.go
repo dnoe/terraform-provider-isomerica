@@ -74,14 +74,19 @@ func (r *smtpRouteResource) Configure(_ context.Context, req resource.ConfigureR
 }
 
 func (r *smtpRouteResource) buildPayload(ctx context.Context, m *smtpRouteModel, isUpdate bool) (map[string]any, error) {
+	svc := m.Service.ValueString()
 	body := map[string]any{
 		"webhook_url": m.WebhookURL.ValueString(),
 	}
 	if !m.Name.IsNull() && !m.Name.IsUnknown() {
 		body["name"] = m.Name.ValueString()
+	} else if isUpdate {
+		body["name"] = ""
 	}
 	if !m.OutputFormat.IsNull() && !m.OutputFormat.IsUnknown() {
 		body["output_format"] = m.OutputFormat.ValueString()
+	} else if isUpdate && svc != "gpshook" && svc != "ocpphook" {
+		body["output_format"] = ""
 	}
 	if !m.AllowedSenders.IsNull() && !m.AllowedSenders.IsUnknown() {
 		var senders []string
@@ -89,11 +94,13 @@ func (r *smtpRouteResource) buildPayload(ctx context.Context, m *smtpRouteModel,
 			return nil, fmt.Errorf("invalid allowed_senders")
 		}
 		body["allowed_senders"] = senders
+	} else if isUpdate && svc != "gpshook" && svc != "ocpphook" {
+		body["allowed_senders"] = []string{}
 	}
-	if m.Service.ValueString() == "cargohook" && !m.StitchTimelines.IsNull() {
+	if svc == "cargohook" && !m.StitchTimelines.IsNull() && !m.StitchTimelines.IsUnknown() {
 		body["stitch_timelines"] = m.StitchTimelines.ValueBool()
 	}
-	if m.Service.ValueString() == "gpshook" && !m.DerivedEvents.IsNull() {
+	if svc == "gpshook" && !m.DerivedEvents.IsNull() && !m.DerivedEvents.IsUnknown() {
 		body["derived_events"] = m.DerivedEvents.ValueBool()
 	}
 	if isUpdate {
@@ -102,21 +109,26 @@ func (r *smtpRouteResource) buildPayload(ctx context.Context, m *smtpRouteModel,
 	return body, nil
 }
 
-func (r *smtpRouteResource) applyResp(raw map[string]any, m *smtpRouteModel) {
+func (r *smtpRouteResource) applyResp(ctx context.Context, raw map[string]any, m *smtpRouteModel) {
 	obj := unwrapNestedObj(raw, "route")
 	if v := strOrNull(obj, "route_id"); !v.IsNull() {
 		m.ID = v
 	} else if v := strOrNull(obj, "id"); !v.IsNull() {
 		m.ID = v
 	}
-	if v := strOrNull(obj, "name"); !v.IsNull() {
-		m.Name = v
+	if _, ok := obj["name"]; ok {
+		m.Name = strOrNull(obj, "name")
 	}
 	if v := strOrNull(obj, "webhook_url"); !v.IsNull() {
 		m.WebhookURL = v
 	}
-	if v := strOrNull(obj, "output_format"); !v.IsNull() {
-		m.OutputFormat = v
+	if _, ok := obj["output_format"]; ok {
+		m.OutputFormat = strOrNull(obj, "output_format")
+	}
+	if rawSenders, ok := obj["allowed_senders"]; ok && rawSenders != nil {
+		if lv, ok := stringListFromAny(ctx, rawSenders); ok {
+			m.AllowedSenders = lv
+		}
 	}
 	if v := strOrNull(obj, "email_address"); !v.IsNull() {
 		m.EmailAddress = v
@@ -132,7 +144,12 @@ func (r *smtpRouteResource) applyResp(raw map[string]any, m *smtpRouteModel) {
 	}
 	if v := strOrNull(obj, "webhook_secret"); !v.IsNull() {
 		m.WebhookSecret = v
+	} else if v := strOrNull(raw, "webhook_secret"); !v.IsNull() {
+		m.WebhookSecret = v
 	}
+	resolveUnknownString(&m.ID)
+	resolveUnknownString(&m.EmailAddress)
+	resolveUnknownString(&m.WebhookSecret)
 }
 
 func (r *smtpRouteResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -151,7 +168,7 @@ func (r *smtpRouteResource) Create(ctx context.Context, req resource.CreateReque
 		resp.Diagnostics.AddError("Create SMTP Route Failed", err.Error())
 		return
 	}
-	r.applyResp(raw, &plan)
+	r.applyResp(ctx, raw, &plan)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -161,8 +178,13 @@ func (r *smtpRouteResource) Read(ctx context.Context, req resource.ReadRequest, 
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	idSeg, err := safePathSeg(state.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Route ID", err.Error())
+		return
+	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, state.Service.ValueString(), http.MethodGet, "/v1/routes/"+state.ID.ValueString(), nil, &raw); err != nil {
+	if err := r.client.DoJSON(ctx, state.Service.ValueString(), http.MethodGet, "/v1/routes/"+idSeg, nil, &raw); err != nil {
 		if client.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -170,7 +192,7 @@ func (r *smtpRouteResource) Read(ctx context.Context, req resource.ReadRequest, 
 		resp.Diagnostics.AddError("Read SMTP Route Failed", err.Error())
 		return
 	}
-	r.applyResp(raw, &state)
+	r.applyResp(ctx, raw, &state)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -180,17 +202,22 @@ func (r *smtpRouteResource) Update(ctx context.Context, req resource.UpdateReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	idSeg, err := safePathSeg(plan.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Route ID", err.Error())
+		return
+	}
 	payload, err := r.buildPayload(ctx, &plan, true)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid Configuration", err.Error())
 		return
 	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, plan.Service.ValueString(), http.MethodPatch, "/v1/routes/"+plan.ID.ValueString(), payload, &raw); err != nil {
+	if err := r.client.DoJSON(ctx, plan.Service.ValueString(), http.MethodPatch, "/v1/routes/"+idSeg, payload, &raw); err != nil {
 		resp.Diagnostics.AddError("Update SMTP Route Failed", err.Error())
 		return
 	}
-	r.applyResp(raw, &plan)
+	r.applyResp(ctx, raw, &plan)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -200,7 +227,12 @@ func (r *smtpRouteResource) Delete(ctx context.Context, req resource.DeleteReque
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.DoJSON(ctx, state.Service.ValueString(), http.MethodDelete, "/v1/routes/"+state.ID.ValueString(), nil, nil); err != nil && !client.IsNotFound(err) {
+	idSeg, err := safePathSeg(state.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Route ID", err.Error())
+		return
+	}
+	if err := r.client.DoJSON(ctx, state.Service.ValueString(), http.MethodDelete, "/v1/routes/"+idSeg, nil, nil); err != nil && !client.IsNotFound(err) {
 		resp.Diagnostics.AddError("Delete SMTP Route Failed", err.Error())
 	}
 }

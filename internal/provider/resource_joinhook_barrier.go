@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 
@@ -57,7 +58,7 @@ func (r *joinHookBarrierResource) Schema(_ context.Context, _ resource.SchemaReq
 			"max_attempts":      schema.Int64Attribute{Optional: true, Computed: true, Default: int64default.StaticInt64(8)},
 			"enabled":           schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(true)},
 			"ingest_url":        schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
-			"inbound_secret":    schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"inbound_secret":    schema.StringAttribute{Optional: true, Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"signing_secret":    schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 		},
 	}
@@ -80,7 +81,7 @@ func (r *joinHookBarrierResource) buildPayload(m *joinHookBarrierModel) (map[str
 	if err != nil {
 		return nil, fmt.Errorf("invalid spec_json: %w", err)
 	}
-	return map[string]any{
+	body := map[string]any{
 		"name":              m.Name.ValueString(),
 		"spec":              spec,
 		"auth_mode":         m.AuthMode.ValueString(),
@@ -88,7 +89,11 @@ func (r *joinHookBarrierResource) buildPayload(m *joinHookBarrierModel) (map[str
 		"exception_ttl_sec": m.ExceptionTTLSec.ValueInt64(),
 		"max_attempts":      m.MaxAttempts.ValueInt64(),
 		"enabled":           m.Enabled.ValueBool(),
-	}, nil
+	}
+	if !m.InboundSecret.IsNull() && !m.InboundSecret.IsUnknown() && m.InboundSecret.ValueString() != "" {
+		body["inbound_secret"] = m.InboundSecret.ValueString()
+	}
+	return body, nil
 }
 
 func (r *joinHookBarrierResource) applyResp(raw map[string]any, m *joinHookBarrierModel) {
@@ -102,11 +107,25 @@ func (r *joinHookBarrierResource) applyResp(raw map[string]any, m *joinHookBarri
 	if v := strOrNull(obj, "auth_mode"); !v.IsNull() {
 		m.AuthMode = v
 	}
-	if _, ok := obj["exception_hold"]; ok {
-		m.ExceptionHold = boolOrDefault(obj, "exception_hold", false)
+	if spec, ok := raw["spec"]; ok && spec != nil {
+		if b, err := json.Marshal(spec); err == nil && (m.SpecJSON.IsNull() || m.SpecJSON.IsUnknown() || m.SpecJSON.ValueString() == "") {
+			m.SpecJSON = types.StringValue(string(b))
+		}
 	}
-	if _, ok := obj["exception_ttl_sec"]; ok {
-		m.ExceptionTTLSec = int64OrDefault(obj, "exception_ttl_sec", 86400)
+	if pol, ok := raw["policy"].(map[string]any); ok {
+		if _, hasHold := pol["exception_hold"]; hasHold {
+			m.ExceptionHold = boolOrDefault(pol, "exception_hold", false)
+		}
+		if _, hasTTL := pol["exception_ttl_sec"]; hasTTL {
+			m.ExceptionTTLSec = int64OrDefault(pol, "exception_ttl_sec", 86400)
+		}
+	} else {
+		if _, ok := obj["exception_hold"]; ok {
+			m.ExceptionHold = boolOrDefault(obj, "exception_hold", false)
+		}
+		if _, ok := obj["exception_ttl_sec"]; ok {
+			m.ExceptionTTLSec = int64OrDefault(obj, "exception_ttl_sec", 86400)
+		}
 	}
 	if _, ok := obj["max_attempts"]; ok {
 		m.MaxAttempts = int64OrDefault(obj, "max_attempts", 8)
@@ -125,6 +144,10 @@ func (r *joinHookBarrierResource) applyResp(raw map[string]any, m *joinHookBarri
 	if v := strOrNull(raw, "signing_secret"); !v.IsNull() {
 		m.SigningSecret = v
 	}
+	resolveUnknownString(&m.ID)
+	resolveUnknownString(&m.IngestURL)
+	resolveUnknownString(&m.InboundSecret)
+	resolveUnknownString(&m.SigningSecret)
 }
 
 func (r *joinHookBarrierResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -153,8 +176,13 @@ func (r *joinHookBarrierResource) Read(ctx context.Context, req resource.ReadReq
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	idSeg, err := safePathSeg(state.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Barrier ID", err.Error())
+		return
+	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, "joinhook", http.MethodGet, "/v1/barriers/"+state.ID.ValueString(), nil, &raw); err != nil {
+	if err := r.client.DoJSON(ctx, "joinhook", http.MethodGet, "/v1/barriers/"+idSeg, nil, &raw); err != nil {
 		if client.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -172,13 +200,18 @@ func (r *joinHookBarrierResource) Update(ctx context.Context, req resource.Updat
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	idSeg, err := safePathSeg(plan.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Barrier ID", err.Error())
+		return
+	}
 	payload, err := r.buildPayload(&plan)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid Configuration", err.Error())
 		return
 	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, "joinhook", http.MethodPatch, "/v1/barriers/"+plan.ID.ValueString(), payload, &raw); err != nil {
+	if err := r.client.DoJSON(ctx, "joinhook", http.MethodPatch, "/v1/barriers/"+idSeg, payload, &raw); err != nil {
 		resp.Diagnostics.AddError("Update JoinHook Barrier Failed", err.Error())
 		return
 	}
@@ -192,11 +225,20 @@ func (r *joinHookBarrierResource) Delete(ctx context.Context, req resource.Delet
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.DoJSON(ctx, "joinhook", http.MethodDelete, "/v1/barriers/"+state.ID.ValueString(), nil, nil); err != nil && !client.IsNotFound(err) {
+	idSeg, err := safePathSeg(state.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Barrier ID", err.Error())
+		return
+	}
+	if err := r.client.DoJSON(ctx, "joinhook", http.MethodDelete, "/v1/barriers/"+idSeg, nil, nil); err != nil && !client.IsNotFound(err) {
 		resp.Diagnostics.AddError("Delete JoinHook Barrier Failed", err.Error())
 	}
 }
 
 func (r *joinHookBarrierResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if _, err := safePathSeg(req.ID, "id"); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

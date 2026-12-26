@@ -57,10 +57,10 @@ func (r *sieveHookRouteResource) Schema(_ context.Context, _ resource.SchemaRequ
 			"mode":              schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("filter_out")},
 			"dedupe_jsonpath":   schema.StringAttribute{Optional: true},
 			"dedupe_window_sec": schema.Int64Attribute{Optional: true, Computed: true, Default: int64default.StaticInt64(0)},
-			"rules_json":        schema.StringAttribute{Optional: true, Description: "JSON array of filter rule objects."},
+			"rules_json":        schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("[]"), Description: "JSON array of filter rule objects."},
 			"enabled":           schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(true)},
 			"ingest_url":        schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
-			"inbound_secret":    schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"inbound_secret":    schema.StringAttribute{Optional: true, Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"signing_secret":    schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 		},
 	}
@@ -78,7 +78,7 @@ func (r *sieveHookRouteResource) Configure(_ context.Context, req resource.Confi
 	r.client = cli
 }
 
-func (r *sieveHookRouteResource) buildPayload(m *sieveHookRouteModel) (map[string]any, error) {
+func (r *sieveHookRouteResource) buildPayload(m *sieveHookRouteModel, isUpdate bool) (map[string]any, error) {
 	body := map[string]any{
 		"name":              m.Name.ValueString(),
 		"target_url":        m.TargetURL.ValueString(),
@@ -89,6 +89,11 @@ func (r *sieveHookRouteResource) buildPayload(m *sieveHookRouteModel) (map[strin
 	}
 	if !m.DedupeJSONPath.IsNull() && !m.DedupeJSONPath.IsUnknown() {
 		body["dedupe_jsonpath"] = m.DedupeJSONPath.ValueString()
+	} else if isUpdate {
+		body["dedupe_jsonpath"] = ""
+	}
+	if !m.InboundSecret.IsNull() && !m.InboundSecret.IsUnknown() && m.InboundSecret.ValueString() != "" {
+		body["inbound_secret"] = m.InboundSecret.ValueString()
 	}
 	if !m.RulesJSON.IsNull() && !m.RulesJSON.IsUnknown() && m.RulesJSON.ValueString() != "" {
 		rules, err := decodeJSONRaw(m.RulesJSON.ValueString())
@@ -127,9 +132,12 @@ func (r *sieveHookRouteResource) applyResp(raw map[string]any, m *sieveHookRoute
 		m.Enabled = boolOrDefault(obj, "enabled", true)
 	}
 	if rules, ok := obj["rules"]; ok && rules != nil {
-		if b, err := json.Marshal(rules); err == nil && m.RulesJSON.IsNull() {
+		if b, err := json.Marshal(rules); err == nil && (m.RulesJSON.IsNull() || m.RulesJSON.IsUnknown() || m.RulesJSON.ValueString() == "") {
 			m.RulesJSON = types.StringValue(string(b))
 		}
+	}
+	if m.RulesJSON.IsUnknown() {
+		m.RulesJSON = types.StringValue("[]")
 	}
 	if v := strOrNull(raw, "ingest_url"); !v.IsNull() {
 		m.IngestURL = v
@@ -141,7 +149,13 @@ func (r *sieveHookRouteResource) applyResp(raw map[string]any, m *sieveHookRoute
 	}
 	if v := strOrNull(raw, "signing_secret"); !v.IsNull() {
 		m.SigningSecret = v
+	} else if v := strOrNull(raw, "outbound_secret"); !v.IsNull() {
+		m.SigningSecret = v
 	}
+	resolveUnknownString(&m.ID)
+	resolveUnknownString(&m.IngestURL)
+	resolveUnknownString(&m.InboundSecret)
+	resolveUnknownString(&m.SigningSecret)
 }
 
 func (r *sieveHookRouteResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
@@ -150,7 +164,7 @@ func (r *sieveHookRouteResource) Create(ctx context.Context, req resource.Create
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	payload, err := r.buildPayload(&plan)
+	payload, err := r.buildPayload(&plan, false)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid Configuration", err.Error())
 		return
@@ -170,8 +184,13 @@ func (r *sieveHookRouteResource) Read(ctx context.Context, req resource.ReadRequ
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	idSeg, err := safePathSeg(state.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Route ID", err.Error())
+		return
+	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, "sievehook", http.MethodGet, "/v1/routes/"+state.ID.ValueString(), nil, &raw); err != nil {
+	if err := r.client.DoJSON(ctx, "sievehook", http.MethodGet, "/v1/routes/"+idSeg, nil, &raw); err != nil {
 		if client.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -189,13 +208,18 @@ func (r *sieveHookRouteResource) Update(ctx context.Context, req resource.Update
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	payload, err := r.buildPayload(&plan)
+	idSeg, err := safePathSeg(plan.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Route ID", err.Error())
+		return
+	}
+	payload, err := r.buildPayload(&plan, true)
 	if err != nil {
 		resp.Diagnostics.AddError("Invalid Configuration", err.Error())
 		return
 	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, "sievehook", http.MethodPatch, "/v1/routes/"+plan.ID.ValueString(), payload, &raw); err != nil {
+	if err := r.client.DoJSON(ctx, "sievehook", http.MethodPatch, "/v1/routes/"+idSeg, payload, &raw); err != nil {
 		resp.Diagnostics.AddError("Update SieveHook Route Failed", err.Error())
 		return
 	}
@@ -209,11 +233,20 @@ func (r *sieveHookRouteResource) Delete(ctx context.Context, req resource.Delete
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.DoJSON(ctx, "sievehook", http.MethodDelete, "/v1/routes/"+state.ID.ValueString(), nil, nil); err != nil && !client.IsNotFound(err) {
+	idSeg, err := safePathSeg(state.ID.ValueString(), "id")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Route ID", err.Error())
+		return
+	}
+	if err := r.client.DoJSON(ctx, "sievehook", http.MethodDelete, "/v1/routes/"+idSeg, nil, nil); err != nil && !client.IsNotFound(err) {
 		resp.Diagnostics.AddError("Delete SieveHook Route Failed", err.Error())
 	}
 }
 
 func (r *sieveHookRouteResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if _, err := safePathSeg(req.ID, "id"); err != nil {
+		resp.Diagnostics.AddError("Invalid Import ID", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("id"), req, resp)
 }

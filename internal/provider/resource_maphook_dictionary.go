@@ -61,6 +61,10 @@ func (r *mapHookDictionaryResource) Configure(_ context.Context, req resource.Co
 }
 
 func (r *mapHookDictionaryResource) upsert(ctx context.Context, m *mapHookDictionaryModel) error {
+	nameSeg, err := safePathSeg(m.Name.ValueString(), "name")
+	if err != nil {
+		return err
+	}
 	entries := map[string]string{}
 	if diags := m.Entries.ElementsAs(ctx, &entries, false); diags.HasError() {
 		return fmt.Errorf("invalid entries map")
@@ -70,7 +74,7 @@ func (r *mapHookDictionaryResource) upsert(ctx context.Context, m *mapHookDictio
 		"entries":     entries,
 	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, "maphook", http.MethodPut, "/v1/dictionaries/"+m.Name.ValueString(), payload, &raw); err != nil {
+	if err := r.client.DoJSON(ctx, "maphook", http.MethodPut, "/v1/dictionaries/"+nameSeg, payload, &raw); err != nil {
 		return err
 	}
 	d := unwrapNestedObj(raw, "dictionary")
@@ -98,8 +102,13 @@ func (r *mapHookDictionaryResource) Read(ctx context.Context, req resource.ReadR
 	if resp.Diagnostics.HasError() {
 		return
 	}
+	nameSeg, err := safePathSeg(state.Name.ValueString(), "name")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Dictionary Name", err.Error())
+		return
+	}
 	var raw map[string]any
-	if err := r.client.DoJSON(ctx, "maphook", http.MethodGet, "/v1/dictionaries/"+state.Name.ValueString(), nil, &raw); err != nil {
+	if err := r.client.DoJSON(ctx, "maphook", http.MethodGet, "/v1/dictionaries/"+nameSeg, nil, &raw); err != nil {
 		if client.IsNotFound(err) {
 			resp.State.RemoveResource(ctx)
 			return
@@ -108,8 +117,8 @@ func (r *mapHookDictionaryResource) Read(ctx context.Context, req resource.ReadR
 		return
 	}
 	d := unwrapNestedObj(raw, "dictionary")
-	if v := strOrNull(d, "description"); !v.IsNull() {
-		state.Description = v
+	if _, ok := d["description"]; ok {
+		state.Description = strOrNull(d, "description")
 	}
 	state.Version = int64OrDefault(d, "version", 1)
 	state.EntryCount = int64OrDefault(d, "entry_count", 0)
@@ -149,11 +158,20 @@ func (r *mapHookDictionaryResource) Delete(ctx context.Context, req resource.Del
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.DoJSON(ctx, "maphook", http.MethodDelete, "/v1/dictionaries/"+state.Name.ValueString(), nil, nil); err != nil && !client.IsNotFound(err) {
+	nameSeg, err := safePathSeg(state.Name.ValueString(), "name")
+	if err != nil {
+		resp.Diagnostics.AddError("Invalid Dictionary Name", err.Error())
+		return
+	}
+	if err := r.client.DoJSON(ctx, "maphook", http.MethodDelete, "/v1/dictionaries/"+nameSeg, nil, nil); err != nil && !client.IsNotFound(err) {
 		resp.Diagnostics.AddError("Delete MapHook Dictionary Failed", err.Error())
 	}
 }
 
 func (r *mapHookDictionaryResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if _, err := safePathSeg(req.ID, "name"); err != nil {
+		resp.Diagnostics.AddError("Invalid Import Name", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("name"), req, resp)
 }

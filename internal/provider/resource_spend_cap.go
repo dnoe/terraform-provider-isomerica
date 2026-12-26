@@ -56,36 +56,55 @@ func (r *spendCapResource) Configure(_ context.Context, req resource.ConfigureRe
 	r.client = cli
 }
 
-func spendCapEndpoint(service string) (method, path, field string) {
+func spendCapWriteEndpoint(service string) (method, path, field string) {
 	switch service {
 	case "sievehook":
 		return http.MethodPatch, "/v1/billing/spend-controls", "spend_cap_cents"
 	case "maphook", "joinhook", "spoolhook":
 		return http.MethodPatch, "/v1/account/spend-controls", "spend_cap_cents"
+	case "zughook":
+		return http.MethodPost, "/v1/tenant/profile", "hard_invoice_cap"
 	default:
 		return http.MethodPut, "/v1/usage/cap", "hard_spend_cap_cents"
 	}
 }
 
+func spendCapReadEndpoint(service string) string {
+	switch service {
+	case "sievehook", "maphook", "joinhook", "spoolhook":
+		return "/v1/suite/status"
+	case "zughook":
+		return "/v1/tenant/me"
+	default:
+		return "/v1/usage"
+	}
+}
+
 func (r *spendCapResource) applyCap(ctx context.Context, m *spendCapModel, clear bool) error {
 	svc := m.Service.ValueString()
-	method, ep, field := spendCapEndpoint(svc)
+	method, ep, field := spendCapWriteEndpoint(svc)
 	payload := map[string]any{}
 	if clear {
-		if field == "spend_cap_cents" {
+		if field == "spend_cap_cents" || field == "hard_invoice_cap" {
 			payload[field] = 0
 		} else {
 			payload[field] = nil
 		}
-		payload["alert_webhook_url"] = ""
+		if svc != "zughook" {
+			payload["alert_webhook_url"] = ""
+		}
 	} else {
 		if !m.HardSpendCapCents.IsNull() && !m.HardSpendCapCents.IsUnknown() {
 			payload[field] = m.HardSpendCapCents.ValueInt64()
 		} else if field == "hard_spend_cap_cents" {
 			payload[field] = nil
 		}
-		if !m.AlertWebhookURL.IsNull() && !m.AlertWebhookURL.IsUnknown() {
-			payload["alert_webhook_url"] = m.AlertWebhookURL.ValueString()
+		if svc != "zughook" {
+			if !m.AlertWebhookURL.IsNull() && !m.AlertWebhookURL.IsUnknown() {
+				payload["alert_webhook_url"] = m.AlertWebhookURL.ValueString()
+			} else {
+				payload["alert_webhook_url"] = ""
+			}
 		}
 	}
 	return r.client.DoJSON(ctx, svc, method, ep, payload, nil)
@@ -110,23 +129,35 @@ func (r *spendCapResource) Read(ctx context.Context, req resource.ReadRequest, r
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	// Preserve state when service does not expose a dedicated spend-cap GET endpoint.
 	svc := state.Service.ValueString()
-	var usagePath string
+	var raw map[string]any
+	if err := r.client.DoJSON(ctx, svc, http.MethodGet, spendCapReadEndpoint(svc), nil, &raw); err != nil {
+		if client.IsNotFound(err) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		resp.Diagnostics.AddError("Read Spend Cap Failed", err.Error())
+		return
+	}
 	switch svc {
 	case "sievehook", "maphook", "joinhook", "spoolhook":
-		resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
-		return
+		if _, ok := raw["spend_cap_cents"]; ok {
+			state.HardSpendCapCents = int64OrNull(raw, "spend_cap_cents")
+		}
+		if _, ok := raw["alert_webhook_url"]; ok {
+			state.AlertWebhookURL = strOrNull(raw, "alert_webhook_url")
+		}
+	case "zughook":
+		bill := unwrapNestedObj(raw, "billing")
+		if _, ok := bill["hard_invoice_cap"]; ok {
+			state.HardSpendCapCents = int64OrNull(bill, "hard_invoice_cap")
+		}
 	default:
-		usagePath = "/v1/usage"
-	}
-	var raw map[string]any
-	if err := r.client.DoJSON(ctx, svc, http.MethodGet, usagePath, nil, &raw); err == nil {
 		if _, ok := raw["hard_spend_cap_cents"]; ok {
 			state.HardSpendCapCents = int64OrNull(raw, "hard_spend_cap_cents")
 		}
-		if v := strOrNull(raw, "alert_webhook_url"); !v.IsNull() {
-			state.AlertWebhookURL = v
+		if _, ok := raw["alert_webhook_url"]; ok {
+			state.AlertWebhookURL = strOrNull(raw, "alert_webhook_url")
 		}
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
@@ -157,5 +188,9 @@ func (r *spendCapResource) Delete(ctx context.Context, req resource.DeleteReques
 }
 
 func (r *spendCapResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if _, err := safePathSeg(req.ID, "service"); err != nil {
+		resp.Diagnostics.AddError("Invalid Service Slug", err.Error())
+		return
+	}
 	resource.ImportStatePassthroughID(ctx, path.Root("service"), req, resp)
 }
