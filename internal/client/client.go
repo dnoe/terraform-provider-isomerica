@@ -32,7 +32,7 @@ var SuiteAuthServices = map[string]bool{
 	"spoolhook": true,
 }
 
-// DefaultEndpoints maps all 15 *hook.dev services to their public production API origins.
+// DefaultEndpoints maps all 17 *hook.dev services to their public production API origins.
 var DefaultEndpoints = map[string]string{
 	"sievehook":   "https://api.sievehook.dev",
 	"maphook":     "https://api.maphook.dev",
@@ -49,6 +49,8 @@ var DefaultEndpoints = map[string]string{
 	"gpshook":     "https://api.gpshook.dev",
 	"ocpphook":    "https://api.ocpphook.dev",
 	"cxmlhook":    "https://api.cxmlhook.dev",
+	"epcishook":   "https://api.epcishook.dev",
+	"railhook":    "https://api.railhook.dev",
 }
 
 var (

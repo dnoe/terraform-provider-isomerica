@@ -376,6 +376,8 @@ func TestConfigureRejectsUntrustedEndpoint(t *testing.T) {
 		"gpshook_api_key":     tftypes.String,
 		"ocpphook_api_key":    tftypes.String,
 		"cxmlhook_api_key":    tftypes.String,
+		"epcishook_api_key":   tftypes.String,
+		"railhook_api_key":    tftypes.String,
 		"endpoints":           tftypes.Map{ElementType: tftypes.String},
 	})
 	cfgResp, err := proto.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{
@@ -396,6 +398,8 @@ func TestConfigureRejectsUntrustedEndpoint(t *testing.T) {
 			"gpshook_api_key":     tftypes.NewValue(tftypes.String, nil),
 			"ocpphook_api_key":    tftypes.NewValue(tftypes.String, nil),
 			"cxmlhook_api_key":    tftypes.NewValue(tftypes.String, nil),
+			"epcishook_api_key":   tftypes.NewValue(tftypes.String, nil),
+			"railhook_api_key":    tftypes.NewValue(tftypes.String, nil),
 			"endpoints":           tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{"sievehook": tftypes.NewValue(tftypes.String, "https://attacker.example")}),
 		}),
 	})
@@ -446,6 +450,8 @@ func TestProtocol6AllResourcesAndDataSources(t *testing.T) {
 		"gpshook_api_key":     tftypes.String,
 		"ocpphook_api_key":    tftypes.String,
 		"cxmlhook_api_key":    tftypes.String,
+		"epcishook_api_key":   tftypes.String,
+		"railhook_api_key":    tftypes.String,
 		"endpoints":           tftypes.Map{ElementType: tftypes.String},
 	})
 	cfgResp, err := proto.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{
@@ -466,6 +472,8 @@ func TestProtocol6AllResourcesAndDataSources(t *testing.T) {
 			"gpshook_api_key":     tftypes.NewValue(tftypes.String, "gps_test_key"),
 			"ocpphook_api_key":    tftypes.NewValue(tftypes.String, nil),
 			"cxmlhook_api_key":    tftypes.NewValue(tftypes.String, nil),
+			"epcishook_api_key":   tftypes.NewValue(tftypes.String, nil),
+			"railhook_api_key":    tftypes.NewValue(tftypes.String, nil),
 			"endpoints":           tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, epMap),
 		}),
 	})
@@ -894,7 +902,7 @@ func TestProviderReadErrorsAndUpdateClearing(t *testing.T) {
 		"edifacthook_api_key": tftypes.String, "x12hook_api_key": tftypes.String, "ledeshook_api_key": tftypes.String,
 		"xerhook_api_key": tftypes.String, "record88_api_key": tftypes.String, "zughook_api_key": tftypes.String,
 		"as2hook_api_key": tftypes.String, "gpshook_api_key": tftypes.String, "ocpphook_api_key": tftypes.String,
-		"cxmlhook_api_key": tftypes.String, "endpoints": tftypes.Map{ElementType: tftypes.String},
+		"cxmlhook_api_key": tftypes.String, "epcishook_api_key": tftypes.String, "railhook_api_key": tftypes.String, "endpoints": tftypes.Map{ElementType: tftypes.String},
 	})
 	cfgResp, err := proto.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{
 		Config: toDyn(t, provType, map[string]tftypes.Value{
@@ -906,8 +914,9 @@ func TestProviderReadErrorsAndUpdateClearing(t *testing.T) {
 			"xerhook_api_key": tftypes.NewValue(tftypes.String, nil), "record88_api_key": tftypes.NewValue(tftypes.String, nil),
 			"zughook_api_key": tftypes.NewValue(tftypes.String, nil), "as2hook_api_key": tftypes.NewValue(tftypes.String, nil),
 			"gpshook_api_key": tftypes.NewValue(tftypes.String, nil), "ocpphook_api_key": tftypes.NewValue(tftypes.String, nil),
-			"cxmlhook_api_key": tftypes.NewValue(tftypes.String, nil),
-			"endpoints":        tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, epMap),
+			"cxmlhook_api_key":  tftypes.NewValue(tftypes.String, nil),
+			"epcishook_api_key": tftypes.NewValue(tftypes.String, nil), "railhook_api_key": tftypes.NewValue(tftypes.String, nil),
+			"endpoints": tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, epMap),
 		}),
 	})
 	if err != nil || len(cfgResp.Diagnostics) > 0 {
@@ -1119,7 +1128,7 @@ func TestProviderContractAgainstOpenAPISpecs(t *testing.T) {
 	hasOp("zughook", zwMethod, zwPath)
 	hasOp("zughook", "GET", spendCapReadEndpoint("zughook"))
 
-	for _, svc := range []string{"as2hook", "x12hook", "cargohook", "edifacthook", "gpshook", "ledeshook", "ocpphook", "cxmlhook", "xerhook", "record88"} {
+	for _, svc := range []string{"as2hook", "x12hook", "cargohook", "edifacthook", "gpshook", "ledeshook", "ocpphook", "cxmlhook", "xerhook", "record88", "epcishook", "railhook"} {
 		hasOp(svc, "GET", serviceUsageEndpoint(svc))
 		wMethod, wPath, _ := spendCapWriteEndpoint(svc)
 		hasOp(svc, wMethod, wPath)

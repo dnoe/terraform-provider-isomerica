@@ -37,6 +37,8 @@ type providerModel struct {
 	GPSHookAPIKey     types.String `tfsdk:"gpshook_api_key"`
 	OCPPHookAPIKey    types.String `tfsdk:"ocpphook_api_key"`
 	CXMLHookAPIKey    types.String `tfsdk:"cxmlhook_api_key"`
+	EPCISHookAPIKey   types.String `tfsdk:"epcishook_api_key"`
+	RailHookAPIKey    types.String `tfsdk:"railhook_api_key"`
 	Endpoints         types.Map    `tfsdk:"endpoints"`
 }
 
@@ -72,6 +74,8 @@ func (p *IsomericaProvider) Schema(_ context.Context, _ provider.SchemaRequest, 
 			"gpshook_api_key":     schema.StringAttribute{Optional: true, Sensitive: true, Description: "Per-service GPSHook API key (env: GPSHOOK_API_KEY)."},
 			"ocpphook_api_key":    schema.StringAttribute{Optional: true, Sensitive: true, Description: "Per-service OCPPHook API key (env: OCPPHOOK_API_KEY)."},
 			"cxmlhook_api_key":    schema.StringAttribute{Optional: true, Sensitive: true, Description: "Per-service cXMLHook API key (env: CXMLHOOK_API_KEY)."},
+			"epcishook_api_key":   schema.StringAttribute{Optional: true, Sensitive: true, Description: "Per-service EpcisHook API key (env: EPCISHOOK_API_KEY)."},
+			"railhook_api_key":    schema.StringAttribute{Optional: true, Sensitive: true, Description: "Per-service RailHook API key (env: RAILHOOK_API_KEY)."},
 			"endpoints": schema.MapAttribute{
 				Optional:    true,
 				ElementType: types.StringType,
@@ -130,6 +134,8 @@ func (p *IsomericaProvider) Configure(ctx context.Context, req provider.Configur
 		"gpshook":     resolveEnvString(data.GPSHookAPIKey, "GPSHOOK_API_KEY"),
 		"ocpphook":    resolveEnvString(data.OCPPHookAPIKey, "OCPPHOOK_API_KEY"),
 		"cxmlhook":    resolveEnvString(data.CXMLHookAPIKey, "CXMLHOOK_API_KEY"),
+		"epcishook":   resolveEnvString(data.EPCISHookAPIKey, "EPCISHOOK_API_KEY"),
+		"railhook":    resolveEnvString(data.RailHookAPIKey, "RAILHOOK_API_KEY"),
 	}
 
 	cli := client.New(client.Config{
